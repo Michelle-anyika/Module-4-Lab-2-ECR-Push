@@ -1,0 +1,124 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Private ECR repository for the ECR Push lab, plus a least-privilege IAM
+  role that GitHub Actions assumes via OIDC to push images to it. Assumes a
+  GitHub OIDC provider already exists in this account (one provider per
+  account covers every repo) — see README for the one-time bootstrap check.
+
+Parameters:
+  RepositoryName:
+    Type: String
+    Default: ecr-push-app
+  GitHubOrg:
+    Type: String
+    Default: Michelle-anyika
+  GitHubRepo:
+    Type: String
+    Default: Module-4-Lab-2-ECR-Push
+  EnvironmentName:
+    Type: String
+    Default: ecr-push-lab
+
+Resources:
+  GitHubActionsEcrPushRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: ecr-push-lab-github-actions-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Sub arn:aws:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+              StringLike:
+                token.actions.githubusercontent.com:sub: !Sub repo:${GitHubOrg}/${GitHubRepo}:*
+      Policies:
+        - PolicyName: ecr-push-only
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:InitiateLayerUpload
+                  - ecr:UploadLayerPart
+                  - ecr:CompleteLayerUpload
+                  - ecr:PutImage
+                Resource: !GetAtt ECRRepository.Arn
+      Tags:
+        - Key: Project
+          Value: !Ref EnvironmentName
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  ECRRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Ref RepositoryName
+      # MUTABLE (not the usual IMMUTABLE best-practice default) because the
+      # lab spec requires every push to retag the image with the same fixed
+      # "yourfullname_appname" tag. A unique "<tag>-<git-sha>" is pushed
+      # alongside it on every build for traceability despite the mutable tag.
+      ImageTagMutability: MUTABLE
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      EncryptionConfiguration:
+        EncryptionType: AES256
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {
+            "rules": [
+              {
+                "rulePriority": 1,
+                "description": "Expire untagged images after 1 day",
+                "selection": { "tagStatus": "untagged", "countType": "sinceImagePushed", "countUnit": "days", "countNumber": 1 },
+                "action": { "type": "expire" }
+              },
+              {
+                "rulePriority": 2,
+                "description": "Keep only the last 15 SHA-tagged images",
+                "selection": { "tagStatus": "tagged", "tagPrefixList": ["anyikamichelle_ecr-push-app-"], "countType": "imageCountMoreThan", "countNumber": 15 },
+                "action": { "type": "expire" }
+              }
+            ]
+          }
+      Tags:
+        - Key: Project
+          Value: !Ref EnvironmentName
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  ECRRepositoryPolicy:
+    Type: AWS::ECR::RepositoryPolicy
+    Properties:
+      RepositoryName: !Ref ECRRepository
+      PolicyText:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowGitHubActionsPushOnly
+            Effect: Allow
+            Principal:
+              AWS: !GetAtt GitHubActionsEcrPushRole.Arn
+            Action:
+              - ecr:BatchCheckLayerAvailability
+              - ecr:InitiateLayerUpload
+              - ecr:UploadLayerPart
+              - ecr:CompleteLayerUpload
+              - ecr:PutImage
+              - ecr:GetDownloadUrlForLayer
+              - ecr:BatchGetImage
+
+Outputs:
+  RepositoryUri:
+    Value: !GetAtt ECRRepository.RepositoryUri
+  RepositoryArn:
+    Value: !GetAtt ECRRepository.Arn
+  GitHubActionsRoleArn:
+    Value: !GetAtt GitHubActionsEcrPushRole.Arn
